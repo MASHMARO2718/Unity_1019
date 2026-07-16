@@ -4,8 +4,16 @@ using System.Text;
 using System.Collections.Generic;
 
 /// <summary>
-/// FrameCapturerと完全同期して関節座標を記録するクラス
-/// カメラ撮影のタイミングと完全に一致する座標データを取得
+/// FrameCapturer の動画フレームと同一フレーム内で GT 関節座標を記録するクラス。
+///
+/// 旧実装は Update() で FrameCapturer のフレーム数をポーリングしていたため、
+/// 画像とGTの間に1〜3フレームのずれが生じていた。
+/// 新実装では FrameCapturer.FrameCaptured イベント（LateUpdate 内・同一コールスタック）で
+/// 記録するため、動画フレーム番号と frame_id が 1:1 で同期する。
+///
+/// 出力:
+///   {outputRoot}/{outputFolderName}/gt_joints.csv          … このカメラ位置の GT
+///   {outputRoot}/synced_joint_positions.csv                … 全カメラ共通マスター（旧形式互換・追記）
 /// </summary>
 public class SyncedJointRecorder : MonoBehaviour
 {
@@ -16,11 +24,14 @@ public class SyncedJointRecorder : MonoBehaviour
     [Tooltip("出力ルート。空欄=プロジェクト直下の Output。FrameCapturer と揃えること")]
     public string outputRootPath = "";
 
-    [Tooltip("出力ルート直下のサブフォルダ名")]
+    [Tooltip("出力ルート直下のサブフォルダ名（動画と同じフォルダ）")]
     public string outputFolderName = "CapturedFrames";
 
-    [Tooltip("出力CSVファイル名（記録開始時に自動でタイムスタンプ付きに変更されます）")]
-    public string csvFileName = "synced_joint_positions.csv";
+    [Tooltip("カメラ別 GT の CSVファイル名")]
+    public string csvFileName = "gt_joints.csv";
+
+    [Tooltip("全カメラ共通マスターCSV（出力ルート直下、旧形式互換）。空欄で無効")]
+    public string masterCsvFileName = "synced_joint_positions.csv";
 
     [Header("Status")]
     [SerializeField]
@@ -36,14 +47,12 @@ public class SyncedJointRecorder : MonoBehaviour
 
     // FrameCapturerとの同期用
     private FrameCapturer frameCapturer;
-    private int lastCapturedFrameCount = 0;
 
     private void Awake()
     {
         // 記録対象のボーン一覧を取得
         bones = (HumanBodyBones[])System.Enum.GetValues(typeof(HumanBodyBones));
-        
-        // FrameCapturerを取得（非推奨警告を回避）
+
         frameCapturer = FindFirstObjectByType<FrameCapturer>();
         if (frameCapturer == null)
         {
@@ -52,10 +61,16 @@ public class SyncedJointRecorder : MonoBehaviour
     }
 
     /// <summary>
-    /// 記録を開始
+    /// 記録を開始（FrameCaptured イベントの購読を開始）
     /// </summary>
     public void StartRecording()
     {
+        if (isRecording)
+        {
+            Debug.LogWarning("[SyncedJointRecorder] 既に記録中です。", this);
+            return;
+        }
+
         if (targetAnimator == null)
         {
             Debug.LogError("[SyncedJointRecorder] Target Animator が設定されていません！", this);
@@ -69,16 +84,17 @@ public class SyncedJointRecorder : MonoBehaviour
         }
 
         string root = CapturePathUtility.ResolveOutputRoot(outputRootPath);
-        string timestampedFileName = $"synced_joint_positions_{System.DateTime.Now:yyyyMMdd_HHmmss}.csv";
-        outputPath = Path.Combine(root, outputFolderName, timestampedFileName);
+        outputPath = Path.Combine(root, outputFolderName, csvFileName);
 
         // データをクリア
         csvLines.Clear();
         recordedFrameCount = 0;
-        lastCapturedFrameCount = 0;
 
         // CSVヘッダーを作成
         CreateCSVHeader();
+
+        // 動画フレームと同一フレーム内で記録するためイベント購読
+        frameCapturer.FrameCaptured += OnFrameCaptured;
 
         isRecording = true;
         Debug.Log("[SyncedJointRecorder] 同期関節座標の記録を開始しました。", this);
@@ -93,6 +109,11 @@ public class SyncedJointRecorder : MonoBehaviour
 
         isRecording = false;
 
+        if (frameCapturer != null)
+        {
+            frameCapturer.FrameCaptured -= OnFrameCaptured;
+        }
+
         // CSVファイルを保存
         SaveCSV();
 
@@ -100,37 +121,25 @@ public class SyncedJointRecorder : MonoBehaviour
         Debug.Log($"[SyncedJointRecorder] 保存先: {outputPath}", this);
     }
 
-    private void Update()
+    /// <summary>
+    /// FrameCapturer の LateUpdate から同一フレーム内で呼ばれる
+    /// </summary>
+    private void OnFrameCaptured(int frameId, float timeSec)
     {
         if (!isRecording) return;
         if (targetAnimator == null) return;
-        if (frameCapturer == null) return;
 
-        // FrameCapturerの撮影フレーム数をチェック
-        int currentCapturedFrameCount = frameCapturer.GetCapturedFrameCount();
-        
-        // 新しいフレームが撮影された場合のみ記録
-        if (currentCapturedFrameCount > lastCapturedFrameCount)
-        {
-            // 撮影されたフレーム数分だけ記録
-            for (int i = lastCapturedFrameCount; i < currentCapturedFrameCount; i++)
-            {
-                RecordFrame(i);
-            }
-            
-            lastCapturedFrameCount = currentCapturedFrameCount;
-        }
+        RecordFrame(frameId, timeSec);
     }
 
     /// <summary>
-    /// CSVヘッダーを作成
+    /// CSVヘッダーを作成（frame_id, time_sec, {Bone}_X, {Bone}_Y, {Bone}_Z, ...）
     /// </summary>
     private void CreateCSVHeader()
     {
         StringBuilder header = new StringBuilder();
-        header.Append("Frame,Time");
+        header.Append("frame_id,time_sec");
 
-        // 各ボーンのX,Y,Z座標カラムを追加
         foreach (HumanBodyBones bone in bones)
         {
             if (bone == HumanBodyBones.LastBone) continue; // LastBoneはスキップ
@@ -145,12 +154,12 @@ public class SyncedJointRecorder : MonoBehaviour
     /// <summary>
     /// 指定フレーム番号の関節座標を記録
     /// </summary>
-    private void RecordFrame(int frameNumber)
+    private void RecordFrame(int frameId, float timeSec)
     {
         StringBuilder line = new StringBuilder();
 
-        // フレーム番号と時間
-        line.Append($"{frameNumber},{Time.time:F3}");
+        // 動画フレーム番号と録画開始からの経過秒数
+        line.Append($"{frameId},{timeSec:F3}");
 
         // 各ボーンの座標を取得
         foreach (HumanBodyBones bone in bones)
@@ -177,28 +186,50 @@ public class SyncedJointRecorder : MonoBehaviour
     }
 
     /// <summary>
-    /// CSVファイルを保存
+    /// カメラ別 gt_joints.csv を保存し、マスターCSVに追記
     /// </summary>
     private void SaveCSV()
     {
         try
         {
-            // 出力ディレクトリが存在しない場合は作成
             string directory = Path.GetDirectoryName(outputPath);
             if (!Directory.Exists(directory))
             {
                 Directory.CreateDirectory(directory);
             }
 
-            // CSVファイルを書き込み
             File.WriteAllLines(outputPath, csvLines, Encoding.UTF8);
-
             Debug.Log($"[SyncedJointRecorder] CSVファイルを保存しました: {outputPath}", this);
+
+            AppendToMasterCSV();
         }
         catch (System.Exception e)
         {
             Debug.LogError($"[SyncedJointRecorder] CSVファイルの保存に失敗しました: {e.Message}", this);
         }
+    }
+
+    /// <summary>
+    /// 全カメラ共通のマスターCSV（旧形式互換ヘッダー Frame,Time,...）にデータ行を追記
+    /// </summary>
+    private void AppendToMasterCSV()
+    {
+        if (string.IsNullOrWhiteSpace(masterCsvFileName)) return;
+        if (csvLines.Count <= 1) return;
+
+        string root = CapturePathUtility.ResolveOutputRoot(outputRootPath);
+        string masterPath = Path.Combine(root, masterCsvFileName);
+
+        var lines = new List<string>();
+        if (!File.Exists(masterPath))
+        {
+            // 旧形式（Frame,Time,...）と互換のヘッダー
+            lines.Add(csvLines[0].Replace("frame_id", "Frame").Replace("time_sec", "Time"));
+        }
+        lines.AddRange(csvLines.GetRange(1, csvLines.Count - 1));
+
+        File.AppendAllLines(masterPath, lines, Encoding.UTF8);
+        Debug.Log($"[SyncedJointRecorder] マスターCSVに追記しました: {masterPath}", this);
     }
 
     /// <summary>
@@ -218,7 +249,7 @@ public class SyncedJointRecorder : MonoBehaviour
     }
 
     /// <summary>
-    /// フレーム数と座標データ数の一致を確認
+    /// 動画フレーム数と記録フレーム数の一致を確認
     /// </summary>
     public void ValidateSync()
     {
@@ -227,8 +258,8 @@ public class SyncedJointRecorder : MonoBehaviour
         int capturedFrames = frameCapturer.GetCapturedFrameCount();
         int recordedFrames = GetRecordedFrameCount();
 
-        Debug.Log($"[SyncedJointRecorder] 同期確認 - 撮影フレーム数: {capturedFrames}, 記録フレーム数: {recordedFrames}");
-        
+        Debug.Log($"[SyncedJointRecorder] 同期確認 - 動画フレーム数: {capturedFrames}, 記録フレーム数: {recordedFrames}");
+
         if (capturedFrames == recordedFrames)
         {
             Debug.Log("[SyncedJointRecorder] ✅ 完全同期しています！", this);
@@ -248,4 +279,3 @@ public class SyncedJointRecorder : MonoBehaviour
         }
     }
 }
-

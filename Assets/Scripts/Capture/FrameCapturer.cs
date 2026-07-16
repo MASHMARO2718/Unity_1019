@@ -1,9 +1,24 @@
 using UnityEngine;
+using System;
 using System.IO;
-using System.Collections;
+
+#if UNITY_EDITOR
+using UnityEditor.Recorder;
+using UnityEditor.Recorder.Encoder;
+using UnityEditor.Recorder.Input;
+#endif
 
 /// <summary>
-/// カメラの映像を連続撮影し、JPG（品質90%）として保存するクラス
+/// カメラ映像を Unity Recorder で MP4 動画（video.mp4）として録画するクラス。
+///
+/// GT（関節座標）との同期のため、録画中は毎フレーム LateUpdate で
+/// FrameCaptured(frameId, timeSec) イベントを発火する。
+/// Recorder はフレーム末尾（LateUpdate 後）にバックバッファを取得するため、
+/// イベント購読側が同一コールスタック内で記録した骨格座標は
+/// 動画の同じフレーム番号と 1:1 で対応する。
+///
+/// 注意: Unity Recorder はエディタ専用（UnityEditor.Recorder）。
+/// スタンドアロンビルドでは録画できない（エラーを出して何もしない）。
 /// </summary>
 public class FrameCapturer : MonoBehaviour
 {
@@ -11,24 +26,30 @@ public class FrameCapturer : MonoBehaviour
     [Tooltip("撮影するカメラ")]
     public Camera targetCamera;
 
-    [Tooltip("撮影画像の幅")]
+    [Tooltip("動画の幅")]
     public int captureWidth = 1280;
 
-    [Tooltip("撮影画像の高さ")]
+    [Tooltip("動画の高さ")]
     public int captureHeight = 720;
 
-    [Tooltip("目標フレームレート")]
+    [Tooltip("動画フレームレート")]
     public int targetFrameRate = 30;
 
-    [Tooltip("固定フレームレート撮影を使用（Time.captureFramerate）")]
+    [Tooltip("固定フレームレート録画（Recorder の Constant FPS。処理落ちしてもフレームを取りこぼさない）")]
     public bool useFixedFrameRate = true;
 
+    [Tooltip("出力映像が上下反転する場合にオンにする（グラフィックスAPI依存）")]
+    public bool flipVideo = false;
+
     [Header("Output Settings")]
-    [Tooltip("出力ルート。空欄=プロジェクト直下の Output。相対=プロジェクトルート基準。例: D:\\Captures または Captures")]
+    [Tooltip("出力ルート。空欄=プロジェクト直下の Output。相対=プロジェクトルート基準。絶対パス可")]
     public string outputRootPath = "";
 
     [Tooltip("出力ルート直下のサブフォルダ名（実行ごとに CaptureSystemManager 等で上書き可）")]
     public string outputFolderName = "CapturedFrames";
+
+    [Tooltip("動画ファイル名（拡張子 .mp4 は自動付与）")]
+    public string videoFileName = "video";
 
     [Header("Status")]
     [SerializeField]
@@ -37,67 +58,122 @@ public class FrameCapturer : MonoBehaviour
     [SerializeField]
     private int capturedFrameCount = 0;
 
+    /// <summary>
+    /// 録画フレームごとに (frameId, timeSec) で発火。
+    /// GT 記録はこのイベント内（同一フレームの LateUpdate）で行うこと。
+    /// </summary>
+    public event Action<int, float> FrameCaptured;
+
     private string outputPath;
     private RenderTexture renderTexture;
-    private Texture2D texture2D;
 
-    private void Awake()
-    {
-        // RenderTexture と Texture2D を作成
-        renderTexture = new RenderTexture(captureWidth, captureHeight, 24);
-        texture2D = new Texture2D(captureWidth, captureHeight, TextureFormat.RGB24, false);
-    }
+#if UNITY_EDITOR
+    private RecorderController recorderController;
+#endif
 
     /// <summary>
-    /// 撮影を開始
+    /// 録画を開始
     /// </summary>
     public void StartCapture()
     {
+        if (isCapturing)
+        {
+            Debug.LogWarning("[FrameCapturer] 既に録画中です。", this);
+            return;
+        }
+
         if (targetCamera == null)
         {
             Debug.LogError("[FrameCapturer] Target Camera が設定されていません！", this);
             return;
         }
 
+#if UNITY_EDITOR
         string root = CapturePathUtility.ResolveOutputRoot(outputRootPath);
         outputPath = Path.Combine(root, outputFolderName);
 
-        // 出力フォルダを作成
-        if (!Directory.Exists(outputPath))
+        try
         {
-            try
-            {
-                Directory.CreateDirectory(outputPath);
-                Debug.Log($"[FrameCapturer] 出力フォルダを作成しました: {outputPath}", this);
-            }
-            catch (System.Exception e)
-            {
-                Debug.LogError($"[FrameCapturer] 出力フォルダの作成に失敗しました: {e.Message}", this);
-                return;
-            }
+            Directory.CreateDirectory(outputPath);
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"[FrameCapturer] 出力フォルダの作成に失敗しました: {e.Message}", this);
+            return;
         }
 
-        // 既存のフレームをクリア（オプション：コメントアウトで上書き防止）
-        ClearPreviousFrames();
+        // GT と動画 fps を一致させるための設定（Recorder の Constant FPS が主、以下は保険）
+        Time.timeScale = 1f;
+        Application.targetFrameRate = targetFrameRate;
+        QualitySettings.vSyncCount = 0;
 
-        // 固定フレームレート設定
-        if (useFixedFrameRate)
+        // カメラを RenderTexture に描画させ、それを Recorder の入力にする
+        renderTexture = new RenderTexture(captureWidth, captureHeight, 24);
+        renderTexture.Create();
+        targetCamera.targetTexture = renderTexture;
+
+        var controllerSettings = ScriptableObject.CreateInstance<RecorderControllerSettings>();
+
+        var movieSettings = ScriptableObject.CreateInstance<MovieRecorderSettings>();
+        movieSettings.name = "FrameCapturer MP4";
+        movieSettings.Enabled = true;
+        movieSettings.EncoderSettings = new CoreEncoderSettings
         {
-            Time.captureFramerate = targetFrameRate;
-            Debug.Log($"[FrameCapturer] 固定フレームレート {targetFrameRate} FPS を設定しました。", this);
+            Codec = CoreEncoderSettings.OutputCodec.MP4,
+            EncodingQuality = CoreEncoderSettings.VideoEncodingQuality.High,
+        };
+        movieSettings.CaptureAudio = false;
+        movieSettings.ImageInputSettings = new RenderTextureInputSettings
+        {
+            OutputWidth = captureWidth,
+            OutputHeight = captureHeight,
+            RenderTexture = renderTexture,
+            FlipFinalOutput = flipVideo,
+        };
+        // OutputFile は拡張子なしで指定する（Recorder が .mp4 を付与）
+        movieSettings.OutputFile = Path.Combine(outputPath, videoFileName).Replace('\\', '/');
+
+        controllerSettings.AddRecorderSettings(movieSettings);
+        controllerSettings.SetRecordModeToManual();
+        controllerSettings.FrameRate = targetFrameRate;
+        controllerSettings.FrameRatePlayback = useFixedFrameRate
+            ? FrameRatePlayback.Constant
+            : FrameRatePlayback.Variable;
+        controllerSettings.CapFrameRate = useFixedFrameRate;
+
+        recorderController = new RecorderController(controllerSettings);
+        recorderController.PrepareRecording();
+
+        if (!recorderController.StartRecording())
+        {
+            Debug.LogError("[FrameCapturer] Recorder の開始に失敗しました。", this);
+            CleanupRecorder();
+            return;
         }
 
         isCapturing = true;
         capturedFrameCount = 0;
 
-        // 撮影コルーチンを開始
-        StartCoroutine(CaptureFramesCoroutine());
+        Debug.Log($"[FrameCapturer] 録画を開始しました: {movieSettings.OutputFile}.mp4 " +
+                  $"({captureWidth}x{captureHeight}, {targetFrameRate}fps)", this);
+#else
+        Debug.LogError("[FrameCapturer] Unity Recorder はエディタ専用です。ビルドでは録画できません。", this);
+#endif
+    }
 
-        Debug.Log("[FrameCapturer] 撮影を開始しました。", this);
+    private void LateUpdate()
+    {
+        if (!isCapturing) return;
+
+        // このフレームの姿勢が動画フレーム capturedFrameCount として書き出される。
+        // Recorder のキャプチャ（フレーム末尾）より前の同一フレーム内で GT を確定させる。
+        float timeSec = capturedFrameCount / (float)targetFrameRate;
+        FrameCaptured?.Invoke(capturedFrameCount, timeSec);
+        capturedFrameCount++;
     }
 
     /// <summary>
-    /// 撮影を停止
+    /// 録画を停止
     /// </summary>
     public void StopCapture()
     {
@@ -105,95 +181,41 @@ public class FrameCapturer : MonoBehaviour
 
         isCapturing = false;
 
-        // 固定フレームレートを解除
-        if (useFixedFrameRate)
-        {
-            Time.captureFramerate = 0;
-            Debug.Log("[FrameCapturer] 固定フレームレートを解除しました。", this);
-        }
-
-        StopAllCoroutines();
-
-        Debug.Log($"[FrameCapturer] 撮影を終了しました。総フレーム数: {capturedFrameCount}", this);
+#if UNITY_EDITOR
+        CleanupRecorder();
+        Debug.Log($"[FrameCapturer] 録画を終了しました。総フレーム数: {capturedFrameCount}", this);
         Debug.Log($"[FrameCapturer] 保存先: {outputPath}", this);
+#endif
     }
 
-    /// <summary>
-    /// 撮影コルーチン
-    /// </summary>
-    private IEnumerator CaptureFramesCoroutine()
+#if UNITY_EDITOR
+    private void CleanupRecorder()
     {
-        while (isCapturing)
+        if (recorderController != null)
         {
-            // フレーム終了まで待機
-            yield return new WaitForEndOfFrame();
-
-            // 1フレームをキャプチャ
-            CaptureFrame();
-        }
-    }
-
-    /// <summary>
-    /// 1フレームをキャプチャして保存
-    /// </summary>
-    private void CaptureFrame()
-    {
-        // カメラの描画先を RenderTexture に設定
-        RenderTexture currentRT = RenderTexture.active;
-        targetCamera.targetTexture = renderTexture;
-        targetCamera.Render();
-
-        // RenderTexture から Texture2D に読み込み
-        RenderTexture.active = renderTexture;
-        texture2D.ReadPixels(new Rect(0, 0, captureWidth, captureHeight), 0, 0);
-        texture2D.Apply();
-
-        // 元に戻す
-        targetCamera.targetTexture = null;
-        RenderTexture.active = currentRT;
-
-        // JPG として保存（品質90%でファイルサイズ大幅削減）
-        byte[] bytes = texture2D.EncodeToJPG(90);
-        string filename = $"frame_{capturedFrameCount:D4}.jpg";
-        string filepath = Path.Combine(outputPath, filename);
-
-        try
-        {
-            File.WriteAllBytes(filepath, bytes);
-            capturedFrameCount++;
-        }
-        catch (System.Exception e)
-        {
-            Debug.LogError($"[FrameCapturer] フレームの保存に失敗しました: {e.Message}", this);
-            StopCapture();
-        }
-    }
-
-    /// <summary>
-    /// 以前のフレームをクリア
-    /// </summary>
-    private void ClearPreviousFrames()
-    {
-        if (Directory.Exists(outputPath))
-        {
-            string[] files = Directory.GetFiles(outputPath, "frame_*.jpg");
-            foreach (string file in files)
+            if (recorderController.IsRecording())
             {
-                try
-                {
-                    File.Delete(file);
-                }
-                catch (System.Exception e)
-                {
-                    Debug.LogWarning($"[FrameCapturer] ファイル削除に失敗: {file} - {e.Message}", this);
-                }
+                recorderController.StopRecording();
             }
-            Debug.Log($"[FrameCapturer] 以前のフレーム {files.Length} 個を削除しました。", this);
+            recorderController = null;
+        }
+
+        if (targetCamera != null)
+        {
+            targetCamera.targetTexture = null;
+        }
+
+        if (renderTexture != null)
+        {
+            renderTexture.Release();
+            Destroy(renderTexture);
+            renderTexture = null;
         }
     }
+#endif
 
     /// <summary>
-    /// 撮影中かどうか
+    /// 録画中かどうか
     /// </summary>
     public bool IsCapturing()
     {
@@ -201,7 +223,7 @@ public class FrameCapturer : MonoBehaviour
     }
 
     /// <summary>
-    /// 撮影フレーム数を取得
+    /// 録画済みフレーム数を取得
     /// </summary>
     public int GetCapturedFrameCount()
     {
@@ -210,20 +232,9 @@ public class FrameCapturer : MonoBehaviour
 
     private void OnDestroy()
     {
-        // リソースのクリーンアップ
-        if (renderTexture != null)
-        {
-            renderTexture.Release();
-            Destroy(renderTexture);
-        }
-
-        if (texture2D != null)
-        {
-            Destroy(texture2D);
-        }
-
-        // 固定フレームレートを解除
-        Time.captureFramerate = 0;
+        isCapturing = false;
+#if UNITY_EDITOR
+        CleanupRecorder();
+#endif
     }
 }
-
