@@ -28,15 +28,25 @@
 
 ## 出力ファイル構造
 
+Play セッションごとに **連番フォルダ（output01, output02, ...）** が自動作成され、
+そのセッションの全カメラ分の出力がまとめて入ります。
+
 ```
-{outputRoot}/                          ← 既定はプロジェクト直下の Output/
-  CapturedFrames_{X}_{Y}_{Z}/
-    video.mp4                          ← 1280x720, 30fps
-    gt_joints.csv                      ← frame_id,time_sec,Hips_X,... （動画と同期済み）
-  CapturedFrames_{X}_{Y}_{Z}/
+C:/projects/MOTIONTRACK/output_set/    ← CaptureSystemManager.outputSetPath（変更可）
+  output01/                            ← 1回目のPlayセッション
+    CapturedFrames_{X}_{Y}_{Z}/
+      video.mp4                        ← 1280x720, 30fps
+      gt_joints.csv                    ← frame_id,time_sec,Hips_X,... （動画と同期済み）
+    CapturedFrames_{X}_{Y}_{Z}/
+      ...
+    synced_joint_positions.csv         ← このセッションのマスター（旧形式互換ヘッダー Frame,Time,...）
+  output02/                            ← 2回目のPlayセッション
     ...
-  synced_joint_positions.csv           ← 全カメラ共通マスター（旧形式互換ヘッダー Frame,Time,...・追記式）
 ```
+
+- **`outputSetPath`**: 連番フォルダを作る基点（既定 `C:/projects/MOTIONTRACK/output_set`。相対ならプロジェクトルート基準）。**空欄にすると連番なしの従来動作**（`captureOutputRootPath` を直接使用）。
+- **`sessionFolderPrefix`**: 連番フォルダ名の接頭辞（既定 `output`）。既存の最大番号 +1 が採番されます。
+- 連番フォルダは **最初の撮影開始時** に作成され、同じ Play セッション中は（Auto Capture の全視点を含め）同じフォルダに出力されます。Play を抜けて再開すると次の番号になります。
 
 - `frame_id`: 動画フレーム番号（0始まり）
 - `time_sec`: 録画開始からの経過秒数（`frame_id / fps` で決定的に算出）
@@ -61,7 +71,7 @@ python scripts/plot_angle_timeseries.py --camera CapturedFrames_4.0_1.0_0.0 --jo
 - **`Time.timeScale = 1` を維持**（`FrameCapturer` が録画開始時に強制設定）。
 - 録画中は `Application.targetFrameRate = 30`、`vSyncCount = 0` を設定。Recorder の **Constant FPS + キャップ**により処理落ちでもフレームは欠落しません（実時間より遅くなるだけ）。
 - 開始/終了フレームで動画とGTの総数が最大1フレームずれる場合があります。`ValidateSync` の警告が2以上のときのみ調査してください。
-- マスターCSV は**追記式**です。撮影セッションをやり直す場合は `synced_joint_positions.csv` を削除してから実行してください。
+- マスターCSV はセッションフォルダ内に**追記式**で作られます。セッションごとにフォルダが分かれるため、通常は削除不要です。
 
 ## MediaPipe 処理（Python 側）
 
@@ -71,7 +81,7 @@ python scripts/plot_angle_timeseries.py --camera CapturedFrames_4.0_1.0_0.0 --jo
 
 ```bash
 pip install mediapipe opencv-python
-python Tools/VideoToCsv.py --input-root Output --output-root 02_mediapipe_processed/mediapipe_processed_csv
+python Tools/VideoToCsv.py --input-root C:/projects/MOTIONTRACK/output_set/output01 --output-root 02_mediapipe_processed/mediapipe_processed_csv
 ```
 
 ---
@@ -88,9 +98,12 @@ Data collection switched from **per-frame JPG sequences to MP4 video** to guaran
   event in `LateUpdate`** for every recorded frame.
 - `SyncedJointRecorder` writes GT rows **inside that event (same frame, same callstack)**,
   eliminating the previous 1–3 frame polling lag.
-- Per-camera output: `CapturedFrames_{X}_{Y}_{Z}/video.mp4` + `gt_joints.csv`
-  (`frame_id,time_sec,...`); a legacy-compatible master `synced_joint_positions.csv`
-  is appended at the output root.
+- Each Play session gets an auto-numbered folder (`output01`, `output02`, ...) under
+  **`outputSetPath`** (default `C:/projects/MOTIONTRACK/output_set`); leave it empty
+  to fall back to the previous flat behavior.
+- Per-camera output inside the session folder: `CapturedFrames_{X}_{Y}_{Z}/video.mp4` +
+  `gt_joints.csv` (`frame_id,time_sec,...`); a legacy-compatible master
+  `synced_joint_positions.csv` is appended at the session root.
 - **Editor-only** (Unity Recorder API); standalone builds log an error instead.
 - Scene setup, trigger zones, `CaptureSystemManager`, and `AutoCaptureManager` are unchanged.
 - Use `Tools/VideoToCsv.py` to run MediaPipe on the videos and produce

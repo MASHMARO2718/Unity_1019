@@ -24,6 +24,30 @@ public static class CapturePathUtility
     }
 
     /// <summary>
+    /// baseRoot 直下に連番フォルダ（例: output01, output02, ...）を新規作成してそのパスを返す。
+    /// 既存の「prefix+数字」フォルダの最大番号 +1 を採番する。
+    /// </summary>
+    public static string CreateNumberedSessionRoot(string baseRoot, string prefix = "output")
+    {
+        Directory.CreateDirectory(baseRoot);
+
+        int max = 0;
+        foreach (string dir in Directory.GetDirectories(baseRoot))
+        {
+            string name = Path.GetFileName(dir);
+            if (name.StartsWith(prefix, System.StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(name.Substring(prefix.Length), out int n) && n > max)
+            {
+                max = n;
+            }
+        }
+
+        string sessionRoot = Path.Combine(baseRoot, $"{prefix}{max + 1:D2}");
+        Directory.CreateDirectory(sessionRoot);
+        return sessionRoot;
+    }
+
+    /// <summary>
     /// ファイルパス。相対はプロジェクトルート基準。絶対パス可。空欄は null。
     /// </summary>
     public static string ResolveFilePath(string configuredPath)

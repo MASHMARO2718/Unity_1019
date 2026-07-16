@@ -47,8 +47,14 @@ public class CaptureSystemManager : MonoBehaviour
     [Tooltip("出力フォルダ名（出力ルート直下）")]
     public string outputFolderName = "CapturedFrames";
 
-    [Tooltip("画像・関節CSVの出力ルート。空欄=プロジェクト直下の Output。相対=プロジェクトルート基準。絶対パス可")]
+    [Tooltip("画像・関節CSVの出力ルート。空欄=プロジェクト直下の Output。相対=プロジェクトルート基準。絶対パス可（outputSetPath 使用時は無視）")]
     public string captureOutputRootPath = "";
+
+    [Tooltip("実行セッションごとに連番フォルダ（output01, output02, ...）を作る基点。空欄なら captureOutputRootPath を直接使用（従来動作）")]
+    public string outputSetPath = "C:/projects/MOTIONTRACK/output_set";
+
+    [Tooltip("連番フォルダ名の接頭辞")]
+    public string sessionFolderPrefix = "output";
 
     [Header("Trigger Zones")]
     [Tooltip("撮影開始トリガー（Z=-3）")]
@@ -66,6 +72,9 @@ public class CaptureSystemManager : MonoBehaviour
     private FrameCapturer frameCapturer;
     private SyncedJointRecorder syncedJointRecorder;
     private bool isRunning = false;
+
+    // このPlayセッションの出力ルート（outputSetPath 配下の連番フォルダ）。初回撮影時に作成
+    private string sessionOutputRoot;
 
     private void Start()
     {
@@ -163,36 +172,61 @@ public class CaptureSystemManager : MonoBehaviour
     }
 
     /// <summary>
-    /// カメラ座標に基づいて出力フォルダ名を設定
+    /// このPlayセッションの出力ルートを取得（初回呼び出し時に連番フォルダを作成）
+    /// </summary>
+    private string GetSessionOutputRoot()
+    {
+        if (!string.IsNullOrEmpty(sessionOutputRoot))
+        {
+            return sessionOutputRoot;
+        }
+
+        if (string.IsNullOrWhiteSpace(outputSetPath))
+        {
+            // 従来動作：captureOutputRootPath をそのまま使用（連番なし）
+            sessionOutputRoot = captureOutputRootPath;
+            return sessionOutputRoot;
+        }
+
+        string baseRoot = CapturePathUtility.ResolveOutputRoot(outputSetPath);
+        sessionOutputRoot = CapturePathUtility.CreateNumberedSessionRoot(baseRoot, sessionFolderPrefix);
+        Debug.Log($"[CaptureSystemManager] セッション出力フォルダを作成しました: {sessionOutputRoot}", this);
+        return sessionOutputRoot;
+    }
+
+    /// <summary>
+    /// 出力ルート（セッション連番フォルダ）とカメラ座標に基づくフォルダ名を設定
     /// </summary>
     private void SetupOutputFolderWithCameraPosition()
     {
-        if (captureCamera == null)
+        string root = GetSessionOutputRoot();
+
+        string folderName = outputFolderName;
+        if (captureCamera != null)
+        {
+            // フォルダ名を生成（小数点1桁まで）
+            Vector3 cameraPos = captureCamera.transform.position;
+            folderName = $"CapturedFrames_{cameraPos.x:F1}_{cameraPos.y:F1}_{cameraPos.z:F1}";
+        }
+        else
         {
             Debug.LogWarning("[CaptureSystemManager] Capture Camera が設定されていないため、デフォルトのフォルダ名を使用します。", this);
-            return;
         }
-
-        // カメラの座標を取得
-        Vector3 cameraPos = captureCamera.transform.position;
-
-        // フォルダ名を生成（小数点1桁まで）
-        string folderName = $"CapturedFrames_{cameraPos.x:F1}_{cameraPos.y:F1}_{cameraPos.z:F1}";
 
         // FrameCapturer と SyncedJointRecorder に設定
         if (frameCapturer != null)
         {
-            frameCapturer.outputRootPath = captureOutputRootPath;
+            frameCapturer.outputRootPath = root;
             frameCapturer.outputFolderName = folderName;
         }
 
         if (syncedJointRecorder != null)
         {
-            syncedJointRecorder.outputRootPath = captureOutputRootPath;
+            syncedJointRecorder.outputRootPath = root;
             syncedJointRecorder.outputFolderName = folderName;
         }
 
-        Debug.Log($"[CaptureSystemManager] 出力フォルダ名を設定しました: {folderName}", this);
+        Debug.Log($"[CaptureSystemManager] 出力先を設定しました: {root}/{folderName}", this);
     }
 
     /// <summary>
