@@ -50,8 +50,8 @@ public class CaptureSystemManager : MonoBehaviour
     [Tooltip("画像・関節CSVの出力ルート。空欄=プロジェクト直下の Output。相対=プロジェクトルート基準。絶対パス可（outputSetPath 使用時は無視）")]
     public string captureOutputRootPath = "";
 
-    [Tooltip("実行セッションごとに連番フォルダ（output01, output02, ...）を作る基点。空欄なら captureOutputRootPath を直接使用（従来動作）")]
-    public string outputSetPath = "C:/projects/MOTIONTRACK/output_set";
+    [Tooltip("実行セッションごとに連番フォルダ（output01, output02, ...）を作る基点。相対=プロジェクトルート基準。空欄なら captureOutputRootPath を直接使用（従来動作）")]
+    public string outputSetPath = "../../MOTIONTRACK/output_set";
 
     [Tooltip("連番フォルダ名の接頭辞")]
     public string sessionFolderPrefix = "output";
